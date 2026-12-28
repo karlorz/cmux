@@ -4,6 +4,7 @@ import { WorkspaceLoadingIndicator } from "@/components/workspace-loading-indica
 import { Button } from "@/components/ui/button";
 import { useVncClipboardBridge } from "@/hooks/useVncClipboardBridge";
 import { useVncPreviewRecovery } from "@/hooks/useVncPreviewRecovery";
+import { useVncTokenRefresh } from "@/hooks/useVncTokenRefresh";
 import { addBrowserReloadListener } from "@/lib/browser-reload-events";
 import { persistentIframeManager } from "@/lib/persistentIframeManager";
 import { getTaskRunBrowserPersistKey } from "@/lib/persistent-webview-keys";
@@ -95,6 +96,13 @@ function BrowserComponent() {
     enabled: isVncIframe,
   });
 
+  const { refreshVncToken } = useVncTokenRefresh({
+    teamSlugOrId,
+    taskRunId,
+    provider: vscodeInfo?.provider,
+    enabled: isVncIframe || useDirectVncFallback,
+  });
+
   const {
     recovery,
     forcedStatus: rfbForcedStatus,
@@ -105,6 +113,7 @@ function BrowserComponent() {
   } = useVncPreviewRecovery({
     persistKey,
     browserUrl,
+    onRecoveryRefresh: refreshVncToken,
   });
 
   const hasBrowserView = Boolean(browserUrl);

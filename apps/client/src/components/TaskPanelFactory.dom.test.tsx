@@ -7,6 +7,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PersistentWebViewProps } from "./persistent-webview";
 import { RenderPanel } from "./TaskPanelFactory";
 
+// Layout tests render without a ConvexProvider.
+vi.mock("@/hooks/useVncTokenRefresh", () => ({
+  useVncTokenRefresh: () => ({ refreshVncToken: () => {} }),
+}));
+
 const hasDomEnvironment =
   typeof document !== "undefined" && typeof window !== "undefined";
 let reactActEnvironmentDescriptor: PropertyDescriptor | undefined;

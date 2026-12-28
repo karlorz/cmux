@@ -22,6 +22,10 @@ import {
   type RunControlApproval,
   type RunControlSessionBinding,
 } from "./runControlSummary";
+import {
+  executeVncTokenRepair,
+  findAuthorizedVncRefreshTarget,
+} from "./taskRunVncRepair";
 
 const CLOUD_WORKSPACE_JWT_TTL = "7d";
 const DEFAULT_JWT_TTL = "12h";
@@ -3277,6 +3281,127 @@ export const updateVSCodeMetadataInternal = internalMutation({
     }
 
     await ctx.db.patch(args.taskRunId, patch);
+  },
+});
+
+const VNC_REPAIR_CANDIDATE_LIMIT = 50;
+
+/**
+ * Guarded CAS mutation for repairing a pve-lxc task run's VNC token URL.
+ * Compares exact previous URL bytes and sibling bindings, and logs nothing.
+ */
+export const repairVncTokenInternal = internalMutation({
+  args: {
+    taskRunId: v.id("taskRuns"),
+    taskId: v.id("tasks"),
+    teamId: v.string(),
+    containerName: v.string(),
+    previousVncUrl: v.string(),
+    replacementVncUrl: v.string(),
+  },
+  returns: v.union(
+    v.literal("conflict"),
+    v.literal("invalid_url"),
+    v.literal("unchanged"),
+    v.literal("update"),
+  ),
+  handler: async (ctx, args) => {
+    return executeVncTokenRepair(
+      {
+        getRun: () => ctx.db.get(args.taskRunId),
+        patchVscode: async (vscode, updatedAt) => {
+          await ctx.db.patch(args.taskRunId, { vscode, updatedAt });
+        },
+      },
+      args,
+    );
+  },
+});
+
+/**
+ * Indexed lookup of pve-lxc task runs on one container within one team.
+ * Bounded to avoid scanning unrelated runs; never exposed publicly.
+ */
+export const listVncRunsByContainerInternal = internalQuery({
+  args: {
+    containerName: v.string(),
+    teamId: v.string(),
+  },
+  returns: v.array(
+    v.object({
+      taskRunId: v.id("taskRuns"),
+      taskId: v.id("tasks"),
+      teamId: v.string(),
+      vncUrl: v.union(v.string(), v.null()),
+    }),
+  ),
+  handler: async (ctx, args) => {
+    const runs = await ctx.db
+      .query("taskRuns")
+      .withIndex("by_vscode_container_name", (q) =>
+        q.eq("vscode.containerName", args.containerName),
+      )
+      .filter((q) => q.eq(q.field("teamId"), args.teamId))
+      .take(VNC_REPAIR_CANDIDATE_LIMIT);
+
+    return runs
+      .filter((run) => run.vscode?.provider === "pve-lxc")
+      .map((run) => ({
+        taskRunId: run._id,
+        taskId: run.taskId,
+        teamId: run.teamId,
+        vncUrl: run.vscode?.vncUrl ?? null,
+      }));
+  },
+});
+
+/**
+ * Authorizes a task run VNC token refresh for an authenticated team member.
+ * Enforces explicit identity + teamMemberships check (getTeamId alone skips
+ * membership when unauthenticated) and scopes to pve-lxc runs on a container.
+ */
+export const getVncRefreshTargetForUserInternal = internalQuery({
+  args: {
+    teamSlugOrId: v.string(),
+    taskRunId: v.id("taskRuns"),
+  },
+  returns: v.union(
+    v.null(),
+    v.object({
+      taskRunId: v.id("taskRuns"),
+      taskId: v.id("tasks"),
+      teamId: v.string(),
+      containerName: v.string(),
+      vncUrl: v.union(v.string(), v.null()),
+    }),
+  ),
+  handler: async (ctx, args) => {
+    return findAuthorizedVncRefreshTarget(
+      {
+        getUserSubject: async () => {
+          const identity = await ctx.auth.getUserIdentity();
+          return identity?.subject ?? null;
+        },
+        findTeamIdBySlug: async (slug) => {
+          const team = await ctx.db
+            .query("teams")
+            .withIndex("by_slug", (q) => q.eq("slug", slug))
+            .first();
+          return team?.teamId ?? null;
+        },
+        hasTeamMembership: async (teamId, userId) => {
+          const membership = await ctx.db
+            .query("teamMemberships")
+            .withIndex("by_team_user", (q) =>
+              q.eq("teamId", teamId).eq("userId", userId),
+            )
+            .first();
+          return membership !== null;
+        },
+        getRunById: () => ctx.db.get(args.taskRunId),
+      },
+      { teamSlugOrId: args.teamSlugOrId, taskRunId: args.taskRunId },
+    );
   },
 });
 

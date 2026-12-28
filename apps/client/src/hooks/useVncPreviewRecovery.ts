@@ -25,6 +25,8 @@ export interface UseVncPreviewRecoveryOptions {
   waitMs?: number;
   /** Automatic remount budget before error UI (default 2) */
   maxAutoRemounts?: number;
+  /** Optional hook to refresh stale server VNC credentials before remount */
+  onRecoveryRefresh?: () => void;
 }
 
 export interface UseVncPreviewRecoveryResult {
@@ -61,6 +63,7 @@ export function useVncPreviewRecovery({
   browserUrl,
   waitMs = DEFAULT_RFB_WAIT_MS,
   maxAutoRemounts = DEFAULT_MAX_AUTO_REMOUNTS,
+  onRecoveryRefresh,
 }: UseVncPreviewRecoveryOptions): UseVncPreviewRecoveryResult {
   const enabled = isVncPreviewUrl(browserUrl);
   const [recovery, dispatchRaw] = useReducer(
@@ -76,6 +79,8 @@ export function useVncPreviewRecovery({
   maxAutoRemountsRef.current = maxAutoRemounts;
   const waitMsRef = useRef(waitMs);
   waitMsRef.current = waitMs;
+  const onRecoveryRefreshRef = useRef(onRecoveryRefresh);
+  onRecoveryRefreshRef.current = onRecoveryRefresh;
   const lastRemountGenRef = useRef(0);
 
   const dispatch = useCallback((event: VncRfbEvent) => {
@@ -102,6 +107,7 @@ export function useVncPreviewRecovery({
         console.warn(
           `[VncPreviewRecovery] RFB wait timed out after ${waitMsRef.current}ms for ${persistKey}`
         );
+        onRecoveryRefreshRef.current?.();
         dispatch({ type: "WAIT_TIMEOUT" });
       }
     }, waitMsRef.current);
@@ -186,6 +192,9 @@ export function useVncPreviewRecovery({
           parsed.retries
         );
         // Parent timer is authoritative for remount budget; still treat as timeout signal
+        if (recoveryRef.current.phase === "waiting") {
+          onRecoveryRefreshRef.current?.();
+        }
         dispatch({ type: "WAIT_TIMEOUT" });
       }
     };
@@ -212,6 +221,7 @@ export function useVncPreviewRecovery({
       return;
     }
     clearWaitTimer();
+    onRecoveryRefreshRef.current?.();
     dispatch({ type: "MANUAL_RETRY" });
   }, [clearWaitTimer, dispatch, enabled]);
 
