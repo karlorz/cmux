@@ -3,12 +3,15 @@ import {
   applyVncTokenToUrl,
   buildVncTokenRefresh,
   buildVncTokenRepair,
+  buildVncUrlRestore,
   executeVncTokenRepair,
+  executeVncUrlRestore,
   findAuthorizedVncRefreshTarget,
   runTaskRunVncReconciliation,
   type VncReconcileDeps,
   type VncRunLike,
   type VncTokenRefreshExpected,
+  type VncUrlRestoreExpected,
 } from "./taskRunVncRepair";
 
 const baseOrigin = "https://port-39380-pvelxc-123.example.test";
@@ -769,5 +772,279 @@ describe("runTaskRunVncReconciliation", () => {
     });
     expect(await runTaskRunVncReconciliation(deps, { teamSlugOrId: "acme", taskRunId: "run-1" }))
       .toEqual({ status: "conflict", updatedCount: 0, skippedCount: 1 });
+  });
+});
+
+describe("buildVncUrlRestore", () => {
+  const restoreExpected: VncUrlRestoreExpected = {
+    taskRunId: "run-1",
+    taskId: "task-1",
+    teamId: "team-1",
+    containerName: "pvelxc-123",
+    currentVncUrl: newUrl,
+    restoreVncUrl: oldUrl,
+  };
+
+  it("restores exact prior URL bytes while preserving latest sibling vscode metadata", () => {
+    const currentRun = {
+      ...makeRunWithVncUrl(newUrl),
+      vscode: {
+        ...makeRunWithVncUrl(newUrl).vscode,
+        statusMessage: "Changed after repair",
+        keepAlive: false,
+      },
+    };
+    const result = buildVncUrlRestore(currentRun, restoreExpected);
+    expect(result).toEqual({
+      status: "update",
+      vscode: { ...currentRun.vscode, vncUrl: oldUrl },
+    });
+  });
+
+  it("restores an original URL without outer tkn or nested token", () => {
+    const tokenlessOld = `${baseOrigin}/?autoconnect=1&resize=scale`;
+    const tokenizedCurrent = applyVncTokenToUrl(tokenlessOld, "fresh-token-123");
+    expect(tokenizedCurrent).not.toBeNull();
+    if (tokenizedCurrent === null) throw new Error("expected tokenized url");
+    const result = buildVncUrlRestore(makeRunWithVncUrl(tokenizedCurrent), {
+      ...restoreExpected,
+      currentVncUrl: tokenizedCurrent,
+      restoreVncUrl: tokenlessOld,
+    });
+    expect(result).toEqual({
+      status: "update",
+      vscode: expect.objectContaining({ vncUrl: tokenlessOld }),
+    });
+  });
+
+  it("restores an original path=websockify without nested tkn from a synced viewer URL", () => {
+    const tokenlessPathOld = `${baseOrigin}/vnc.html?autoconnect=1&path=websockify`;
+    const tokenizedCurrent = applyVncTokenToUrl(tokenlessPathOld, "fresh-token-123");
+    expect(tokenizedCurrent).not.toBeNull();
+    if (tokenizedCurrent === null) throw new Error("expected tokenized url");
+    const result = buildVncUrlRestore(makeRunWithVncUrl(tokenizedCurrent), {
+      ...restoreExpected,
+      currentVncUrl: tokenizedCurrent,
+      restoreVncUrl: tokenlessPathOld,
+    });
+    expect(result.status).toBe("update");
+    if (result.status !== "update") throw new Error("expected update");
+    expect(result.vscode.vncUrl).toBe(tokenlessPathOld);
+  });
+
+  it("returns unchanged when current URL already equals restore URL", () => {
+    expect(
+      buildVncUrlRestore(makeRunWithVncUrl(oldUrl), restoreExpected),
+    ).toEqual({ status: "unchanged" });
+  });
+
+  it("returns conflict when current URL matches neither currentVncUrl nor restoreVncUrl", () => {
+    expect(
+      buildVncUrlRestore(
+        makeRunWithVncUrl(`${baseOrigin}/?tkn=third-party-write`),
+        restoreExpected,
+      ),
+    ).toEqual({ status: "conflict" });
+  });
+
+  it("returns conflict when current vncUrl is missing", () => {
+    const noVncUrl = {
+      ...run,
+      vscode: { ...run.vscode, vncUrl: undefined },
+    };
+    expect(buildVncUrlRestore(noVncUrl, restoreExpected)).toEqual({
+      status: "conflict",
+    });
+  });
+
+  it.each([
+    ["null run", null],
+    ["taskRunId mismatch", { ...makeRunWithVncUrl(newUrl), _id: "other-run" }],
+    ["taskId mismatch", { ...makeRunWithVncUrl(newUrl), taskId: "other-task" }],
+    ["teamId mismatch", { ...makeRunWithVncUrl(newUrl), teamId: "other-team" }],
+    [
+      "non pve-lxc provider",
+      { ...makeRunWithVncUrl(newUrl), vscode: { ...run.vscode, provider: "morph", vncUrl: newUrl } },
+    ],
+    [
+      "container mismatch",
+      { ...makeRunWithVncUrl(newUrl), vscode: { ...run.vscode, containerName: "pvelxc-other", vncUrl: newUrl } },
+    ],
+    [
+      "missing vscode",
+      { _id: "run-1", taskId: "task-1", teamId: "team-1", vscode: undefined },
+    ],
+  ])("returns conflict on binding mismatch: %s", (_label, candidate) => {
+    expect(buildVncUrlRestore(candidate, restoreExpected)).toEqual({
+      status: "conflict",
+    });
+  });
+
+  it.each([
+    ["different host", "https://port-39380-other.example.test/?tkn=old-token"],
+    ["different protocol", "http://port-39380-pvelxc-123.example.test/?tkn=old-token"],
+    ["different port", "https://port-39380-pvelxc-123.example.test:8443/?tkn=old-token"],
+    ["different pathname", `${baseOrigin}/vnc.html?tkn=old-token`],
+    ["different non-token value", `${baseOrigin}/?tkn=old-token&autoconnect=0`],
+  ])("returns invalid_url on routing change: %s", (_label, restoreUrl) => {
+    const cur = `${baseOrigin}/?tkn=new-token&autoconnect=1`;
+    expect(
+      buildVncUrlRestore(makeRunWithVncUrl(cur), {
+        ...restoreExpected,
+        currentVncUrl: cur,
+        restoreVncUrl: restoreUrl,
+      }),
+    ).toEqual({ status: "invalid_url" });
+  });
+
+  it("returns invalid_url when non-token query parameter order differs", () => {
+    const cur = `${baseOrigin}/?a=1&b=2&tkn=new-token`;
+    const restore = `${baseOrigin}/?b=2&a=1&tkn=old-token`;
+    expect(
+      buildVncUrlRestore(makeRunWithVncUrl(cur), {
+        ...restoreExpected,
+        currentVncUrl: cur,
+        restoreVncUrl: restore,
+      }),
+    ).toEqual({ status: "invalid_url" });
+  });
+
+  it("returns invalid_url when path parameter presence differs", () => {
+    expect(
+      buildVncUrlRestore(makeRunWithVncUrl(viewerNewUrl), {
+        ...restoreExpected,
+        currentVncUrl: viewerNewUrl,
+        restoreVncUrl: oldUrl,
+      }),
+    ).toEqual({ status: "invalid_url" });
+  });
+
+  it("returns invalid_url when nested path non-token params differ", () => {
+    const cur = `${baseOrigin}/?tkn=new&path=websockify%3Ftkn%3Dnew%26foo%3D1`;
+    const restore = `${baseOrigin}/?tkn=old&path=websockify%3Ftkn%3Dold%26foo%3D2`;
+    expect(
+      buildVncUrlRestore(makeRunWithVncUrl(cur), {
+        ...restoreExpected,
+        currentVncUrl: cur,
+        restoreVncUrl: restore,
+      }),
+    ).toEqual({ status: "invalid_url" });
+  });
+
+  it.each([
+    ["duplicate outer tkn", `${baseOrigin}/?tkn=a&tkn=b`],
+    ["empty outer tkn", `${baseOrigin}/?tkn=`],
+    ["ambiguous token param", `${baseOrigin}/?tkn=old-token&token=x`],
+    ["ambiguous auth param", `${baseOrigin}/?tkn=old-token&auth=x`],
+    ["url credentials", `https://user:pass@port-39380-pvelxc-123.example.test/?tkn=old-token`],
+    ["url hash", `${baseOrigin}/?tkn=old-token#frag`],
+    ["non-http scheme", "ws://port-39380-pvelxc-123.example.test/?tkn=old-token"],
+    ["unparseable url", "not a url"],
+    ["protocol-relative nested path", `${baseOrigin}/?tkn=new-token&path=${encodeURIComponent("//evil.example.test/websockify?tkn=x")}`],
+    ["non-websockify nested path", `${baseOrigin}/?tkn=new-token&path=${encodeURIComponent("/admin?tkn=x")}`],
+  ])("returns invalid_url on malformed restoreVncUrl: %s", (_label, badRestore) => {
+    const cur = `${baseOrigin}/?tkn=new-token`;
+    expect(
+      buildVncUrlRestore(makeRunWithVncUrl(cur), {
+        ...restoreExpected,
+        currentVncUrl: cur,
+        restoreVncUrl: badRestore,
+      }),
+    ).toEqual({ status: "invalid_url" });
+  });
+
+  it("returns conflict when malformed currentVncUrl expectation differs from stored bytes", () => {
+    const cur = `${baseOrigin}/?tkn=new-token`;
+    expect(
+      buildVncUrlRestore(makeRunWithVncUrl(cur), {
+        ...restoreExpected,
+        currentVncUrl: "not-a-valid-url",
+        restoreVncUrl: oldUrl,
+      }),
+    ).toEqual({ status: "conflict" });
+  });
+
+  it("returns invalid_url when exact-matching stored current URL is malformed", () => {
+    expect(
+      buildVncUrlRestore(makeRunWithVncUrl("not-a-valid-url"), {
+        ...restoreExpected,
+        currentVncUrl: "not-a-valid-url",
+        restoreVncUrl: oldUrl,
+      }),
+    ).toEqual({ status: "invalid_url" });
+  });
+
+  it.each([
+    `${baseOrigin}/?tkn=old-token`,
+    `${baseOrigin}/vnc.html?tkn=old-token&autoconnect=1&path=websockify%3Ftkn%3Dold-token`,
+    `${baseOrigin}/?autoconnect=1&resize=scale`,
+    `${baseOrigin}/vnc.html?autoconnect=1&path=websockify`,
+    `${baseOrigin}/`,
+  ])("round-trips repair then restore to exact original bytes for %s", (originalUrl) => {
+    const refreshed = applyVncTokenToUrl(originalUrl, "fresh-token-123");
+    expect(refreshed).not.toBeNull();
+    if (refreshed === null) throw new Error("expected refreshed url");
+    const afterRepair = makeRunWithVncUrl(refreshed);
+    const restored = buildVncUrlRestore(afterRepair, {
+      ...restoreExpected,
+      currentVncUrl: refreshed,
+      restoreVncUrl: originalUrl,
+    });
+    expect(restored.status).toBe("update");
+    if (restored.status !== "update") throw new Error("expected update");
+    expect(restored.vscode.vncUrl).toBe(originalUrl);
+  });
+});
+
+describe("executeVncUrlRestore", () => {
+  const restoreExpected: VncUrlRestoreExpected = {
+    taskRunId: "run-1",
+    taskId: "task-1",
+    teamId: "team-1",
+    containerName: "pvelxc-123",
+    currentVncUrl: newUrl,
+    restoreVncUrl: oldUrl,
+  };
+
+  it("patches only vscode and updatedAt on update", async () => {
+    const patches: Array<{ vscode: unknown; updatedAt: number }> = [];
+    const status = await executeVncUrlRestore(
+      {
+        getRun: async () => makeRunWithVncUrl(newUrl),
+        patchVscode: async (vscode, updatedAt) => {
+          patches.push({ vscode, updatedAt });
+        },
+      },
+      restoreExpected,
+      654321,
+    );
+    expect(status).toBe("update");
+    expect(patches).toEqual([
+      { vscode: { ...run.vscode, vncUrl: oldUrl }, updatedAt: 654321 },
+    ]);
+  });
+
+  it.each([
+    ["conflict", makeRunWithVncUrl(`${baseOrigin}/?tkn=other`), restoreExpected],
+    [
+      "invalid_url",
+      makeRunWithVncUrl(newUrl),
+      { ...restoreExpected, restoreVncUrl: `${baseOrigin}/?tkn=old-token&extra=1` },
+    ],
+    ["unchanged", makeRunWithVncUrl(oldUrl), restoreExpected],
+  ])("never patches on %s", async (expectedStatus, currentRun, exp) => {
+    let patchCount = 0;
+    const status = await executeVncUrlRestore(
+      {
+        getRun: async () => currentRun,
+        patchVscode: async () => {
+          patchCount += 1;
+        },
+      },
+      exp,
+      999,
+    );
+    expect(status).toBe(expectedStatus);
+    expect(patchCount).toBe(0);
   });
 });

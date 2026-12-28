@@ -28,6 +28,15 @@ export type VncTokenRepairExpected = {
   replacementVncUrl: string;
 };
 
+export type VncUrlRestoreExpected = {
+  taskRunId: string;
+  taskId: string;
+  teamId: string;
+  containerName: string;
+  currentVncUrl: string;
+  restoreVncUrl: string;
+};
+
 export type VncTokenRefreshExpected = {
   taskRunId: string;
   taskId: string;
@@ -367,6 +376,43 @@ export function buildVncTokenRepair<TVSCode extends VncRepairVSCode>(
   };
 }
 
+export function buildVncUrlRestore<TVSCode extends VncRepairVSCode>(
+  run: VncRunLike<TVSCode> | null,
+  expected: VncUrlRestoreExpected,
+): VncTokenRepairResult<TVSCode> {
+  if (!hasMatchingBinding(run, expected)) {
+    return { status: "conflict" };
+  }
+
+  const currentVncUrl = run.vscode.vncUrl;
+  if (
+    typeof currentVncUrl !== "string" ||
+    (currentVncUrl !== expected.currentVncUrl &&
+      currentVncUrl !== expected.restoreVncUrl)
+  ) {
+    return { status: "conflict" };
+  }
+
+  const currentTarget = parseVncTokenUrl(expected.currentVncUrl);
+  const restoreTarget = parseVncTokenUrl(expected.restoreVncUrl);
+  if (
+    !currentTarget ||
+    !restoreTarget ||
+    !haveMatchingRouting(currentTarget, restoreTarget)
+  ) {
+    return { status: "invalid_url" };
+  }
+
+  if (currentVncUrl === expected.restoreVncUrl) {
+    return { status: "unchanged" };
+  }
+
+  return {
+    status: "update",
+    vscode: { ...run.vscode, vncUrl: expected.restoreVncUrl },
+  };
+}
+
 export function buildVncTokenRefresh<TVSCode extends VncRepairVSCode>(
   run: VncRunLike<TVSCode> | null,
   expected: VncTokenRefreshExpected,
@@ -419,6 +465,22 @@ export async function executeVncTokenRepair<TVSCode extends VncRepairVSCode>(
 ): Promise<VncTokenRepairStatus> {
   const run = await store.getRun();
   const result = buildVncTokenRepair(run, expected);
+  if (result.status === "update") {
+    await store.patchVscode(result.vscode, now);
+  }
+  return result.status;
+}
+
+export async function executeVncUrlRestore<TVSCode extends VncRepairVSCode>(
+  store: {
+    getRun: () => Promise<VncRunLike<TVSCode> | null>;
+    patchVscode: (vscode: TVSCode, updatedAt: number) => Promise<void>;
+  },
+  expected: VncUrlRestoreExpected,
+  now: number = Date.now(),
+): Promise<VncTokenRepairStatus> {
+  const run = await store.getRun();
+  const result = buildVncUrlRestore(run, expected);
   if (result.status === "update") {
     await store.patchVscode(result.vscode, now);
   }

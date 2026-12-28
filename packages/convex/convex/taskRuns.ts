@@ -24,6 +24,7 @@ import {
 } from "./runControlSummary";
 import {
   executeVncTokenRepair,
+  executeVncUrlRestore,
   findAuthorizedVncRefreshTarget,
 } from "./taskRunVncRepair";
 
@@ -3307,6 +3308,38 @@ export const repairVncTokenInternal = internalMutation({
   ),
   handler: async (ctx, args) => {
     return executeVncTokenRepair(
+      {
+        getRun: () => ctx.db.get(args.taskRunId),
+        patchVscode: async (vscode, updatedAt) => {
+          await ctx.db.patch(args.taskRunId, { vscode, updatedAt });
+        },
+      },
+      args,
+    );
+  },
+});
+
+/**
+ * Rollback helper restoring exact prior vncUrl bytes under byte-exact CAS and
+ * identical routing (scheme/host/port/path and non-token params). Logs nothing.
+ */
+export const restoreVncUrlExactInternal = internalMutation({
+  args: {
+    taskRunId: v.id("taskRuns"),
+    taskId: v.id("tasks"),
+    teamId: v.string(),
+    containerName: v.string(),
+    currentVncUrl: v.string(),
+    restoreVncUrl: v.string(),
+  },
+  returns: v.union(
+    v.literal("conflict"),
+    v.literal("invalid_url"),
+    v.literal("unchanged"),
+    v.literal("update"),
+  ),
+  handler: async (ctx, args) => {
+    return executeVncUrlRestore(
       {
         getRun: () => ctx.db.get(args.taskRunId),
         patchVscode: async (vscode, updatedAt) => {
