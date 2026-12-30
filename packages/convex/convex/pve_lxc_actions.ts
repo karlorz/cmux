@@ -1,6 +1,16 @@
 "use node";
 
-import { internalAction } from "./_generated/server";
+import { action, internalAction } from "./_generated/server";
+import { internal } from "./_generated/api";
+import type { Id } from "./_generated/dataModel";
+import {
+  applyVncTokenToUrl,
+  hasAllowedVncBinding,
+  parseAllowedVncBindings,
+  runTaskRunVncReconciliation,
+  type VncReconcileResult,
+  type VncTokenRepairStatus,
+} from "./taskRunVncRepair";
 import { v } from "convex/values";
 import { PveLxcClient, type PveLxcInstance } from "@cmux/pve-lxc-client";
 import {
@@ -109,10 +119,160 @@ export function vncUrlWithToken(
   token: string | null
 ): string | undefined {
   if (!vncUrl || !token) return vncUrl;
-  const url = new URL(vncUrl);
-  url.searchParams.set("tkn", token);
-  return url.toString();
+  const next = applyVncTokenToUrl(vncUrl, token);
+  if (next === null) {
+    console.warn("[pve_lxc_actions] vncUrlWithToken skipped malformed or ambiguous VNC URL");
+    return vncUrl;
+  }
+  return next;
 }
+
+/**
+ * Extract origin (scheme/host/port) without query credentials for routing checks.
+ */
+export function vncOriginOf(vncUrl: string | undefined): string | null {
+  if (!vncUrl) return null;
+  try {
+    const origin = new URL(vncUrl).origin;
+    return origin === "null" ? null : origin;
+  } catch {
+    return null;
+  }
+}
+
+async function loadContainerVncAuthForRefresh(
+  containerName: string,
+): Promise<
+  | { status: "ready"; token: string; vncOrigin: string | null }
+  | { status: "unavailable" }
+> {
+  try {
+    const client = getPveLxcClient();
+    const instance = await client.instances.get({ instanceId: containerName });
+    if (instance.status !== "running") {
+      return { status: "unavailable" };
+    }
+    const token = await fetchVncAuthToken(
+      instance,
+      VNC_TOKEN_POLL_EXEC_TIMEOUT_MS,
+    );
+    if (!token) {
+      return { status: "unavailable" };
+    }
+    const { vncUrl } = extractNetworkingUrls(instance);
+    const vncOrigin = vncOriginOf(vncUrl);
+    if (!vncOrigin) {
+      return { status: "unavailable" };
+    }
+    return {
+      status: "ready",
+      token,
+      vncOrigin,
+    };
+  } catch (err) {
+    // Log error class only: raw provider errors can embed request URLs/headers.
+    console.warn(
+      `[pve_lxc_actions] VNC token refresh container read failed (${err instanceof Error ? err.name : "unknown"})`,
+    );
+    return { status: "unavailable" };
+  }
+}
+
+type VncRepairCandidateRow = {
+  taskRunId: Id<"taskRuns">;
+  taskId: Id<"tasks">;
+  teamId: string;
+  vncUrl: string | null;
+};
+
+type VncRepairTargetRow = VncRepairCandidateRow & {
+  containerName: string;
+};
+
+/**
+ * Authorized client-callable action that refreshes stale or tokenless pve-lxc
+ * taskRun.vscode.vncUrl values from the live container token file.
+ *
+ * Never accepts a token or URL from the client. The browser's reactive
+ * taskRuns.get subscription receives an updated vncUrl and reloads the viewer.
+ */
+export const reconcileTaskRunVncToken = action({
+  args: {
+    teamSlugOrId: v.string(),
+    taskRunId: v.id("taskRuns"),
+  },
+  returns: v.object({
+    status: v.union(
+      v.literal("not_authorized"),
+      v.literal("unavailable"),
+      v.literal("updated"),
+      v.literal("unchanged"),
+      v.literal("conflict"),
+    ),
+    updatedCount: v.number(),
+    skippedCount: v.number(),
+  }),
+  handler: async (ctx, args): Promise<VncReconcileResult> => {
+    const rawAllowed = process.env.CMUX_VNC_CONTAINER_BINDINGS;
+    const allowedBindings = parseAllowedVncBindings(rawAllowed);
+    if (rawAllowed && allowedBindings.length === 0) {
+      console.warn(
+        "[pve_lxc_actions] CMUX_VNC_CONTAINER_BINDINGS is malformed or invalid; VNC reconcile disabled",
+      );
+    }
+    return runTaskRunVncReconciliation<
+      VncRepairTargetRow,
+      VncRepairCandidateRow
+    >(
+      {
+        getUserSubject: async (): Promise<string | null> => {
+          const identity = await ctx.auth.getUserIdentity();
+          return identity?.subject ?? null;
+        },
+        loadAuthorizedTarget: (): Promise<VncRepairTargetRow | null> =>
+          ctx.runQuery(
+            internal.taskRuns.getVncRefreshTargetForUserInternal,
+            {
+              teamSlugOrId: args.teamSlugOrId,
+              taskRunId: args.taskRunId,
+            },
+          ),
+        loadContainerAuth: loadContainerVncAuthForRefresh,
+        listCandidates: (
+          teamId: string,
+          containerName: string,
+        ): Promise<VncRepairCandidateRow[]> =>
+          ctx.runQuery(internal.taskRuns.listVncRunsByContainerInternal, {
+            teamId,
+            containerName,
+          }),
+        hasConfiguredBinding: (teamId, taskRunId, containerName) =>
+          hasAllowedVncBinding(
+            allowedBindings,
+            teamId,
+            taskRunId,
+            containerName,
+          ),
+        applyRepair: ({
+          candidate,
+          containerName,
+          previousVncUrl,
+          replacementVncUrl,
+        }): Promise<VncTokenRepairStatus> =>
+          ctx.runMutation(internal.taskRuns.repairVncTokenInternal, {
+            taskRunId: candidate.taskRunId,
+            taskId: candidate.taskId,
+            teamId: candidate.teamId,
+            containerName,
+            previousVncUrl,
+            replacementVncUrl,
+          }),
+        log: (message) => console.info(message),
+      },
+      { teamSlugOrId: args.teamSlugOrId, taskRunId: args.taskRunId },
+    );
+  },
+});
 
 /**
  * Extract networking URLs and fetch the VNC auth token in parallel,

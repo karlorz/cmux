@@ -32,6 +32,7 @@ import type { TestResultsPanelProps } from "./TestResultsPanel";
 import { shouldUseServerIframePreflight } from "@/hooks/useIframePreflight";
 import { useVncClipboardBridge } from "@/hooks/useVncClipboardBridge";
 import { useVncPreviewRecovery } from "@/hooks/useVncPreviewRecovery";
+import { useVncTokenRefresh } from "@/hooks/useVncTokenRefresh";
 import { RFB_TIMEOUT_ERROR_MESSAGE } from "@/lib/vnc-preview-recovery";
 import { Button } from "@/components/ui/button";
 
@@ -219,6 +220,9 @@ interface PanelFactoryProps {
 interface BrowserPanelContentProps {
   browserUrl: string;
   browserPersistKey: string;
+  teamSlugOrId?: string;
+  taskRunId?: Id<"taskRuns">;
+  provider?: string;
   isExpanded: boolean;
   isAnyPanelExpanded: boolean;
   isActivePanel: boolean;
@@ -234,6 +238,9 @@ interface BrowserPanelContentProps {
 function BrowserPanelContent({
   browserUrl,
   browserPersistKey,
+  teamSlugOrId,
+  taskRunId,
+  provider,
   isExpanded,
   isAnyPanelExpanded,
   isActivePanel,
@@ -252,6 +259,13 @@ function BrowserPanelContent({
     enabled: isVncIframe,
   });
 
+  const { refreshVncToken } = useVncTokenRefresh({
+    teamSlugOrId,
+    taskRunId,
+    provider,
+    enabled: isVncIframe,
+  });
+
   const {
     recovery,
     forcedStatus: rfbForcedStatus,
@@ -262,6 +276,7 @@ function BrowserPanelContent({
   } = useVncPreviewRecovery({
     persistKey: browserPersistKey,
     browserUrl,
+    onRecoveryRefresh: refreshVncToken,
   });
 
   const ariaBusy = rfbRecoveryEnabled ? rfbBusy : isBrowserBusy;
@@ -687,6 +702,7 @@ const RenderPanelComponent = (props: PanelFactoryProps): ReactNode => {
       const {
         browserUrl,
         browserPersistKey,
+        teamSlugOrId,
         setBrowserStatus,
         browserPlaceholder,
         selectedRun,
@@ -711,6 +727,9 @@ const RenderPanelComponent = (props: PanelFactoryProps): ReactNode => {
           <BrowserPanelContent
             browserUrl={browserUrl}
             browserPersistKey={browserPersistKey}
+            teamSlugOrId={teamSlugOrId}
+            taskRunId={selectedRun?._id}
+            provider={selectedRun?.vscode?.provider}
             isExpanded={isExpanded}
             isAnyPanelExpanded={isAnyPanelExpanded}
             isActivePanel={isActivePanel}
