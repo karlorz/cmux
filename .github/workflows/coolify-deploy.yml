@@ -47,6 +47,8 @@ jobs:
     steps:
       - name: Resolve target commit
         id: target
+        env:
+          REQUESTED_SHA: ${{ inputs.sha }}
         uses: actions/github-script@v7
         with:
           script: |
@@ -56,7 +58,7 @@ jobs:
             let branch = "main";
 
             if (isManual) {
-              const requestedSha = core.getInput("sha").trim();
+              const requestedSha = (process.env.REQUESTED_SHA || "").trim();
               const repoInfo = await github.rest.repos.get({ owner, repo });
               branch = repoInfo.data.default_branch;
 
@@ -394,7 +396,11 @@ jobs:
           service_url="${base_url}/api/v1/services/${COOLIFY_RESOURCE_UUID}"
 
           deadline=$(( $(date +%s) + 1200 ))
-          poll_interval=10
+          poll_interval=15
+          # Require ~90s of sustained health so stale Coolify DB status or a brief
+          # pre-healthcheck window cannot report a rollout healthy prematurely.
+          required_streak=6
+          streak=0
           tmp_file="$(mktemp)"
           trap 'rm -f "$tmp_file"' EXIT
 
@@ -406,16 +412,16 @@ jobs:
               "${service_url}" || true)"
 
             if [[ "${http_code}" != "200" ]]; then
+              streak=0
               echo "Coolify service API returned HTTP ${http_code}; retrying..."
               sleep "${poll_interval}"
               continue
             fi
 
             service_status="$(jq -r '.status // "unknown"' "${tmp_file}")"
-            apps_healthy="$(jq -r '[.applications[].status == "running:healthy"] | all' "${tmp_file}")"
-            client_url="$(jq -r '.applications[] | select(.name == "cmux-client") | .fqdn // empty' "${tmp_file}")"
-
-            echo "Coolify service status: ${service_status}"
+            apps_count="$(jq -r '(.applications // []) | length' "${tmp_file}")"
+            apps_healthy="$(jq -r '[.applications[]?.status == "running:healthy"] | all' "${tmp_file}")"
+            client_url="$(jq -r '.applications[]? | select(.name == "cmux-client") | .fqdn // empty' "${tmp_file}")"
 
             if [[ -n "${client_url:-}" && "${client_url:-null}" != "null" ]]; then
               echo "environment_url=${client_url%:8080}" >> "$GITHUB_OUTPUT"
@@ -423,9 +429,17 @@ jobs:
               echo "environment_url=${COOLIFY_ENV_URL}" >> "$GITHUB_OUTPUT"
             fi
 
-            if [[ "${service_status}" == "running:healthy" && "${apps_healthy}" == "true" ]]; then
-              echo "conclusion=success" >> "$GITHUB_OUTPUT"
-              exit 0
+            if [[ "${service_status}" == "running:healthy" && "${apps_healthy}" == "true" && "${apps_count}" -gt 0 ]]; then
+              streak=$((streak + 1))
+              echo "Coolify service status: ${service_status} (sustained ${streak}/${required_streak}, apps=${apps_count})"
+              if (( streak >= required_streak )); then
+                echo "conclusion=success" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            else
+              streak=0
+              echo "Coolify service status: ${service_status} (streak reset, apps=${apps_count})"
+              jq -r '.applications[]? | "  app \(.name // "?"): \(.status // "?")"' "${tmp_file}" | head -10
             fi
 
             sleep "${poll_interval}"
