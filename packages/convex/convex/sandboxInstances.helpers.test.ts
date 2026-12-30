@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildPublicCreateActivityInsert,
+  buildPublicCreateActivityPatch,
+  buildPublicResumeActivityInsert,
+  buildRecordCreateInternalPatch,
   buildSandboxInstanceActivityMetadata,
   buildSandboxInstanceActivityInsert,
   canRecordResumeForOwnership,
@@ -305,6 +309,110 @@ describe("sandboxInstances.helpers", () => {
           hasMatchingTaskRun: false,
         }),
       ).toBe(false);
+    });
+  });
+
+  describe("ownership write guards for VNC reconciliation trust", () => {
+    it("public create insert omits teamId and userId for pve-lxc", () => {
+      const result = buildPublicCreateActivityInsert(
+        {
+          instanceId: "pvelxc-victim",
+          provider: "pve-lxc",
+          vmid: 221,
+          teamId: "team-attacker",
+          userId: "user-attacker",
+        },
+        1000,
+      );
+      expect("teamId" in result).toBe(false);
+      expect("userId" in result).toBe(false);
+      expect(result).toEqual({
+        instanceId: "pvelxc-victim",
+        provider: "pve-lxc",
+        vmid: 221,
+        createdAt: 1000,
+      });
+    });
+
+    it("public create insert blocks teamId on pvelxc- prefix even if provider spoofed as morph", () => {
+      const result = buildPublicCreateActivityInsert(
+        {
+          instanceId: "pvelxc-victim",
+          provider: "morph",
+          teamId: "team-attacker",
+          userId: "user-attacker",
+        },
+        1000,
+      );
+      expect("teamId" in result).toBe(false);
+      expect("userId" in result).toBe(false);
+    });
+
+    it("public create insert keeps teamId for non-pve providers", () => {
+      const result = buildPublicCreateActivityInsert(
+        {
+          instanceId: "morphvm_abc",
+          provider: "morph",
+          teamId: "team-1",
+        },
+        1000,
+      );
+      expect(result.teamId).toBe("team-1");
+    });
+
+    it("public create patch never writes teamId or userId", () => {
+      const result = buildPublicCreateActivityPatch({
+        vmid: 221,
+        teamId: "team-attacker",
+        userId: "user-attacker",
+        isCloudWorkspace: true,
+      });
+      expect(result).toEqual({ vmid: 221, isCloudWorkspace: true });
+      expect("teamId" in result).toBe(false);
+      expect("userId" in result).toBe(false);
+    });
+
+    it("public resume insert omits teamId for pve-lxc and keeps it for morph", () => {
+      const pve = buildPublicResumeActivityInsert(
+        { instanceId: "pvelxc-victim", provider: "pve-lxc", teamId: "team-attacker" },
+        2000,
+      );
+      expect("teamId" in pve).toBe(false);
+      const morph = buildPublicResumeActivityInsert(
+        { instanceId: "morphvm_abc", provider: "morph", teamId: "team-1" },
+        2000,
+      );
+      expect(morph.teamId).toBe("team-1");
+    });
+
+    it("internal create patch never overwrites an already set teamId or userId", () => {
+      const result = buildRecordCreateInternalPatch(
+        { teamId: "team-owner", userId: "user-owner" },
+        {
+          vmid: 222,
+          teamId: "team-attacker",
+          userId: "user-attacker",
+        },
+      );
+      expect(result).toEqual({ vmid: 222 });
+      expect("teamId" in result).toBe(false);
+      expect("userId" in result).toBe(false);
+    });
+
+    it("internal create patch fills teamId and userId only when currently undefined", () => {
+      const result = buildRecordCreateInternalPatch(
+        { teamId: undefined, userId: undefined },
+        { teamId: "team-owner", userId: "user-owner", vmid: 221 },
+      );
+      expect(result).toEqual({ teamId: "team-owner", userId: "user-owner", vmid: 221 });
+    });
+
+    it("internal create patch leaves ownership untouched when args omit it", () => {
+      const result = buildRecordCreateInternalPatch(
+        { teamId: "team-owner", userId: "user-owner" },
+        { vmid: 221 },
+      );
+      expect(result).toEqual({ vmid: 221 });
     });
   });
 });

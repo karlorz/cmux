@@ -1,5 +1,34 @@
 import { isUuid } from "../_shared/team";
 
+export const VNC_REPAIR_CANDIDATE_LIMIT = 50;
+
+export type VncContainerOwnershipRow = {
+  provider: string;
+  teamId?: string | undefined;
+  stoppedAt?: number | undefined;
+};
+
+/**
+ * Evaluates server-recorded sandboxInstanceActivity rows for one container.
+ * Any explicit teamId claim conflicting with teamId fails closed; unowned
+ * activity rows (teamId undefined) never grant ownership on their own.
+ */
+export function hasTrustedContainerOwnership(
+  rows: ReadonlyArray<VncContainerOwnershipRow>,
+  teamId: string,
+): boolean {
+  const claimed = rows.filter((row) => row.teamId !== undefined);
+  if (claimed.some((row) => row.teamId !== teamId)) {
+    return false;
+  }
+  return rows.some(
+    (row) =>
+      row.provider === "pve-lxc" &&
+      row.teamId === teamId &&
+      row.stoppedAt === undefined,
+  );
+}
+
 export type VncRepairVSCode = {
   provider: string;
   containerName?: string | undefined;
@@ -517,6 +546,10 @@ export async function findAuthorizedVncRefreshTarget<
     findTeamIdBySlug: (slug: string) => Promise<string | null>;
     hasTeamMembership: (teamId: string, userId: string) => Promise<boolean>;
     getRunById: (id: string) => Promise<TRun | null>;
+    hasServerContainerOwnership: (
+      teamId: string,
+      containerName: string,
+    ) => Promise<boolean>;
   },
   args: { teamSlugOrId: string; taskRunId: string },
 ): Promise<
@@ -545,7 +578,19 @@ export async function findAuthorizedVncRefreshTarget<
     !run.vscode ||
     run.vscode.provider !== "pve-lxc" ||
     !run.vscode.containerName ||
-    run.vscode.containerName.trim().length === 0
+    run.vscode.containerName.trim().length === 0 ||
+    run.vscode.containerName !== run.vscode.containerName.trim()
+  ) {
+    return null;
+  }
+
+  // run.vscode.containerName is client-writable via updateVSCodeInstance; require
+  // independent server-recorded ownership by run.teamId before any token read.
+  if (
+    !(await deps.hasServerContainerOwnership(
+      run.teamId,
+      run.vscode.containerName,
+    ))
   ) {
     return null;
   }
@@ -640,11 +685,17 @@ export async function runTaskRunVncReconciliation<
     }
   }
 
+  // Target is inserted first, so slicing preserves it while capping the total batch.
+  const candidates = Array.from(candidatesById.values()).slice(
+    0,
+    VNC_REPAIR_CANDIDATE_LIMIT,
+  );
+
   let updatedCount = 0;
   let skippedCount = 0;
   let hadGuardFailure = false;
 
-  for (const candidate of candidatesById.values()) {
+  for (const candidate of candidates) {
     const refresh = buildVncTokenRefresh(
       {
         _id: candidate.taskRunId,

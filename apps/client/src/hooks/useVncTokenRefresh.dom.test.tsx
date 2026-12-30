@@ -96,6 +96,29 @@ describe("useVncTokenRefresh", () => {
     });
   }
 
+  it("reconciles run B immediately on A -> B prop change while A is in flight", async () => {
+    const runB = "run-456" as Id<"taskRuns">;
+    mockReconcile.mockImplementationOnce(
+      () => new Promise(() => {})
+    );
+    await renderHarness({ provider: "pve-lxc", taskRunId: RUN_123 });
+    expect(mockReconcile).toHaveBeenCalledTimes(1);
+    expect(mockReconcile).toHaveBeenLastCalledWith({
+      teamSlugOrId: "team-acme",
+      taskRunId: RUN_123,
+    });
+
+    await renderHarness({ provider: "pve-lxc", taskRunId: runB });
+    expect(mockReconcile).toHaveBeenCalledTimes(2);
+    expect(mockReconcile).toHaveBeenLastCalledWith({
+      teamSlugOrId: "team-acme",
+      taskRunId: runB,
+    });
+
+    act(() => latestRefresh?.());
+    expect(mockReconcile).toHaveBeenCalledTimes(2);
+  });
+
   it("reconciles once on mount for pve-lxc runs", async () => {
     await renderHarness({ provider: "pve-lxc", taskRunId: RUN_123 });
     expect(mockReconcile).toHaveBeenCalledTimes(1);

@@ -7,7 +7,9 @@ import {
   executeVncTokenRepair,
   executeVncUrlRestore,
   findAuthorizedVncRefreshTarget,
+  hasTrustedContainerOwnership,
   runTaskRunVncReconciliation,
+  VNC_REPAIR_CANDIDATE_LIMIT,
   type VncReconcileDeps,
   type VncRunLike,
   type VncTokenRefreshExpected,
@@ -470,12 +472,15 @@ describe("findAuthorizedVncRefreshTarget", () => {
     findTeamIdBySlug: (slug: string) => Promise<string | null>;
     hasTeamMembership: (teamId: string, uid: string) => Promise<boolean>;
     getRunById: (id: string) => Promise<VncRunLike | null>;
+    hasServerContainerOwnership: (teamId: string, containerName: string) => Promise<boolean>;
   }> = {}) {
     const calls: string[] = [];
     const getUserSubject = overrides.getUserSubject ?? (async () => userId);
     const findTeamIdBySlug = overrides.findTeamIdBySlug ?? (async () => teamUuid);
     const hasTeamMembership = overrides.hasTeamMembership ?? (async () => true);
     const getRunById = overrides.getRunById ?? (async () => ({ ...run, teamId: teamUuid }));
+    const hasServerContainerOwnership =
+      overrides.hasServerContainerOwnership ?? (async () => true);
     return {
       calls,
       deps: {
@@ -494,6 +499,10 @@ describe("findAuthorizedVncRefreshTarget", () => {
         getRunById: async (id: string) => {
           calls.push("run");
           return getRunById(id);
+        },
+        hasServerContainerOwnership: async (teamId: string, containerName: string) => {
+          calls.push("ownership");
+          return hasServerContainerOwnership(teamId, containerName);
         },
       },
     };
@@ -555,15 +564,119 @@ describe("findAuthorizedVncRefreshTarget", () => {
       { teamSlugOrId: teamUuid, taskRunId },
     )).toBeNull();
   });
+
+  it("refuses a forged run containerName when server container ownership belongs to another team", async () => {
+    const foreignContainer = "pvelxc-foreign";
+    const forgedRun = {
+      ...run,
+      teamId: teamUuid,
+      vscode: {
+        ...run.vscode,
+        containerName: foreignContainer,
+        vncUrl: `https://port-39380-${foreignContainer}.example.test/?tkn=guessed`,
+      },
+    };
+    let ownershipArgs: [string, string] | null = null;
+    const { deps } = makeDeps({
+      getRunById: async () => forgedRun,
+      hasServerContainerOwnership: async (teamId, containerName) => {
+        ownershipArgs = [teamId, containerName];
+        return false;
+      },
+    });
+    expect(await findAuthorizedVncRefreshTarget(
+      deps,
+      { teamSlugOrId: teamUuid, taskRunId },
+    )).toBeNull();
+    expect(ownershipArgs).toEqual([teamUuid, foreignContainer]);
+  });
+
+  it("skips ownership lookup when run binding fields are invalid", async () => {
+    const { deps, calls } = makeDeps({
+      getRunById: async () => ({
+        ...run,
+        teamId: teamUuid,
+        vscode: { ...run.vscode, containerName: " pvelxc-123 " },
+      }),
+    });
+    expect(await findAuthorizedVncRefreshTarget(
+      deps,
+      { teamSlugOrId: teamUuid, taskRunId },
+    )).toBeNull();
+    expect(calls).toEqual(["identity", "membership", "run"]);
+  });
+
+  it("records ownership lookup after run load for authorized targets", async () => {
+    const { deps, calls } = makeDeps();
+    await findAuthorizedVncRefreshTarget(
+      deps,
+      { teamSlugOrId: teamUuid, taskRunId },
+    );
+    expect(calls).toEqual(["identity", "membership", "run", "ownership"]);
+  });
+});
+
+describe("hasTrustedContainerOwnership", () => {
+  it("returns false for empty or unowned-only rows", () => {
+    expect(hasTrustedContainerOwnership([], "team-1")).toBe(false);
+    expect(hasTrustedContainerOwnership(
+      [{ provider: "pve-lxc", teamId: undefined }],
+      "team-1",
+    )).toBe(false);
+  });
+
+  it("returns true for an active pve-lxc row owned by the team", () => {
+    expect(hasTrustedContainerOwnership(
+      [{ provider: "pve-lxc", teamId: "team-1", stoppedAt: undefined }],
+      "team-1",
+    )).toBe(true);
+  });
+
+  it("ignores unowned rows when an active owned row matches", () => {
+    expect(hasTrustedContainerOwnership(
+      [
+        { provider: "pve-lxc", teamId: undefined },
+        { provider: "pve-lxc", teamId: "team-1" },
+      ],
+      "team-1",
+    )).toBe(true);
+  });
+
+  it("fails closed on any conflicting teamId claim", () => {
+    expect(hasTrustedContainerOwnership(
+      [
+        { provider: "pve-lxc", teamId: "team-1" },
+        { provider: "pve-lxc", teamId: "team-2" },
+      ],
+      "team-1",
+    )).toBe(false);
+  });
+
+  it("requires matching provider and non-stopped activity", () => {
+    expect(hasTrustedContainerOwnership(
+      [{ provider: "morph", teamId: "team-1" }],
+      "team-1",
+    )).toBe(false);
+    expect(hasTrustedContainerOwnership(
+      [{ provider: "pve-lxc", teamId: "team-1", stoppedAt: 12345 }],
+      "team-1",
+    )).toBe(false);
+  });
 });
 
 describe("runTaskRunVncReconciliation", () => {
-  const target = {
+  const target: {
+    taskRunId: string;
+    taskId: string;
+    teamId: string;
+    containerName: string;
+    vncUrl: string | null;
+  } = {
     taskRunId: "run-1",
     taskId: "task-1",
     teamId: "team-1",
     containerName: "pvelxc-123",
-    vncUrl: viewerOldUrl as string | null,
+    vncUrl: viewerOldUrl,
   };
 
   function makeReconcileDeps(overrides: Partial<VncReconcileDeps> = {}) {
@@ -575,10 +688,11 @@ describe("runTaskRunVncReconciliation", () => {
     const logs: string[] = [];
     let containerLoads = 0;
 
+    const defaultVncOrigin: string | null = baseOrigin;
     const loadContainerAuth = overrides.loadContainerAuth ?? (async () => ({
       status: "ready" as const,
       token: "secret-live-token-999",
-      vncOrigin: baseOrigin as string | null,
+      vncOrigin: defaultVncOrigin,
     }));
     const applyRepair = overrides.applyRepair ?? (async () => "update" as const);
 
@@ -633,6 +747,80 @@ describe("runTaskRunVncReconciliation", () => {
     expect(result).toEqual({ status: "not_authorized", updatedCount: 0, skippedCount: 0 });
     expect(getContainerLoads()).toBe(0);
     expect(repairs).toHaveLength(0);
+  });
+
+  it("refuses forged containerName + vncUrl on own run before loadContainerAuth and any patch", async () => {
+    const teamA = "123e4567-e89b-12d3-a456-426614174000";
+    const foreignContainer = "pvelxc-team-b-container";
+    const foreignOrigin = `https://port-39380-${foreignContainer}.example.test`;
+    const forgedRun = {
+      ...run,
+      teamId: teamA,
+      vscode: {
+        ...run.vscode,
+        containerName: foreignContainer,
+        vncUrl: `${foreignOrigin}/?tkn=forged`,
+      },
+    };
+    const { deps, repairs, getContainerLoads } = makeReconcileDeps({
+      loadAuthorizedTarget: () =>
+        findAuthorizedVncRefreshTarget(
+          {
+            getUserSubject: async () => "user-1",
+            findTeamIdBySlug: async () => teamA,
+            hasTeamMembership: async (tid) => tid === teamA,
+            getRunById: async () => forgedRun,
+            hasServerContainerOwnership: async (ownerTeamId, containerName) =>
+              ownerTeamId === teamA && containerName === "pvelxc-123",
+          },
+          { teamSlugOrId: teamA, taskRunId: "run-1" },
+        ),
+    });
+    const result = await runTaskRunVncReconciliation(deps, {
+      teamSlugOrId: teamA,
+      taskRunId: "run-1",
+    });
+    expect(result).toEqual({
+      status: "not_authorized",
+      updatedCount: 0,
+      skippedCount: 0,
+    });
+    expect(getContainerLoads()).toBe(0);
+    expect(repairs).toHaveLength(0);
+  });
+
+  it("caps total patched candidates to VNC_REPAIR_CANDIDATE_LIMIT including target", async () => {
+    const listed = Array.from({ length: 60 }, (_v, i) => ({
+      taskRunId: i === 0 ? "run-1" : `run-${i + 1}`,
+      taskId: "task-1",
+      teamId: "team-1",
+      vncUrl: viewerOldUrl,
+    }));
+    const { deps, repairs } = makeReconcileDeps({
+      listCandidates: async () => listed,
+    });
+    const result = await runTaskRunVncReconciliation(deps, {
+      teamSlugOrId: "acme",
+      taskRunId: "run-1",
+    });
+    expect(repairs.length).toBeLessThanOrEqual(VNC_REPAIR_CANDIDATE_LIMIT);
+    expect(repairs.length).toBe(VNC_REPAIR_CANDIDATE_LIMIT);
+    expect(repairs.some((r) => r.candidate.taskRunId === "run-1")).toBe(true);
+    expect(result.updatedCount).toBe(VNC_REPAIR_CANDIDATE_LIMIT);
+  });
+
+  it("never writes a candidate from another team", async () => {
+    const { deps, repairs } = makeReconcileDeps({
+      listCandidates: async () => [
+        { taskRunId: "run-1", taskId: "task-1", teamId: "team-1", vncUrl: viewerOldUrl },
+        { taskRunId: "run-other", taskId: "task-9", teamId: "team-2", vncUrl: viewerOldUrl },
+      ],
+    });
+    await runTaskRunVncReconciliation(deps, {
+      teamSlugOrId: "acme",
+      taskRunId: "run-1",
+    });
+    expect(repairs.map((r) => r.candidate.taskRunId)).toEqual(["run-1"]);
   });
 
   it("fails closed with secret-safe logs when token read fails", async () => {

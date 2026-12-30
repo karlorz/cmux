@@ -24,29 +24,30 @@ export function useVncTokenRefresh({
   enabled?: boolean;
 }): { refreshVncToken: () => void } {
   const reconcile = useAction(api.pve_lxc_actions.reconcileTaskRunVncToken);
-  const lastAttemptAtRef = useRef<number | null>(null);
-  const inFlightRef = useRef(false);
+  const lastAttemptByTargetRef = useRef(new Map<string, number>());
+  const inFlightTargetsRef = useRef(new Set<string>());
 
   const refreshVncToken = useCallback(() => {
     if (!enabled || !teamSlugOrId || !taskRunId || provider !== "pve-lxc") {
       return;
     }
-    if (inFlightRef.current) {
+    const targetKey = `${teamSlugOrId}\u0000${taskRunId}`;
+    if (inFlightTargetsRef.current.has(targetKey)) {
       return;
     }
     const now = Date.now();
     if (
       !shouldAttemptVncTokenRefresh({
         provider,
-        lastAttemptAt: lastAttemptAtRef.current,
+        lastAttemptAt: lastAttemptByTargetRef.current.get(targetKey) ?? null,
         now,
       })
     ) {
       return;
     }
 
-    inFlightRef.current = true;
-    lastAttemptAtRef.current = now;
+    inFlightTargetsRef.current.add(targetKey);
+    lastAttemptByTargetRef.current.set(targetKey, now);
 
     void reconcile({ teamSlugOrId, taskRunId })
       .then((result) => {
@@ -63,7 +64,7 @@ export function useVncTokenRefresh({
         );
       })
       .finally(() => {
-        inFlightRef.current = false;
+        inFlightTargetsRef.current.delete(targetKey);
       });
   }, [enabled, provider, reconcile, taskRunId, teamSlugOrId]);
 

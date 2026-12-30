@@ -72,3 +72,77 @@ export function buildSandboxInstanceActivityInsert(
     createdAt,
   };
 }
+
+export type SandboxActivityNonOwnershipPatch = Omit<
+  SandboxInstanceActivityMetadata,
+  "teamId" | "userId"
+>;
+
+// Public writers must never grant or transfer team ownership used by VNC token refresh.
+export function buildPublicCreateActivityInsert(
+  args: SandboxInstanceActivityCreateArgs,
+  createdAt: number,
+): SandboxInstanceActivityCreateArgs & { createdAt: number } {
+  if (args.provider === "pve-lxc" || args.instanceId.startsWith("pvelxc-")) {
+    return buildSandboxInstanceActivityInsert(
+      { ...args, teamId: undefined, userId: undefined },
+      createdAt,
+    );
+  }
+  return buildSandboxInstanceActivityInsert(args, createdAt);
+}
+
+export function buildPublicCreateActivityPatch(
+  args: SandboxInstanceActivityMetadata,
+): SandboxActivityNonOwnershipPatch {
+  const {
+    vmid,
+    hostname,
+    snapshotId,
+    snapshotProvider,
+    templateVmid,
+    isCloudWorkspace,
+  } = buildSandboxInstanceActivityMetadata(args);
+  return {
+    ...(vmid !== undefined ? { vmid } : {}),
+    ...(hostname !== undefined ? { hostname } : {}),
+    ...(snapshotId !== undefined ? { snapshotId } : {}),
+    ...(snapshotProvider !== undefined ? { snapshotProvider } : {}),
+    ...(templateVmid !== undefined ? { templateVmid } : {}),
+    ...(isCloudWorkspace !== undefined ? { isCloudWorkspace } : {}),
+  };
+}
+
+export function buildPublicResumeActivityInsert(
+  args: { instanceId: string; provider: RuntimeProvider; teamId?: string },
+  now: number,
+): {
+  instanceId: string;
+  provider: RuntimeProvider;
+  lastResumedAt: number;
+  teamId?: string;
+  createdAt: number;
+} {
+  return {
+    instanceId: args.instanceId,
+    provider: args.provider,
+    lastResumedAt: now,
+    ...(args.provider !== "pve-lxc" && args.teamId !== undefined
+      ? { teamId: args.teamId }
+      : {}),
+    createdAt: now,
+  };
+}
+
+// Internal create fills missing ownership but never overwrites a recorded owner.
+export function buildRecordCreateInternalPatch(
+  existing: { teamId?: string | undefined; userId?: string | undefined },
+  args: SandboxInstanceActivityMetadata,
+): SandboxInstanceActivityMetadata {
+  const { teamId, userId, ...rest } = buildSandboxInstanceActivityMetadata(args);
+  return {
+    ...rest,
+    ...(existing.teamId === undefined && teamId !== undefined ? { teamId } : {}),
+    ...(existing.userId === undefined && userId !== undefined ? { userId } : {}),
+  };
+}

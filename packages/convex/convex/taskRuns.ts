@@ -26,6 +26,8 @@ import {
   executeVncTokenRepair,
   executeVncUrlRestore,
   findAuthorizedVncRefreshTarget,
+  hasTrustedContainerOwnership,
+  VNC_REPAIR_CANDIDATE_LIMIT,
 } from "./taskRunVncRepair";
 
 const CLOUD_WORKSPACE_JWT_TTL = "7d";
@@ -3285,8 +3287,6 @@ export const updateVSCodeMetadataInternal = internalMutation({
   },
 });
 
-const VNC_REPAIR_CANDIDATE_LIMIT = 50;
-
 /**
  * Guarded CAS mutation for repairing a pve-lxc task run's VNC token URL.
  * Compares exact previous URL bytes and sibling bindings, and logs nothing.
@@ -3390,8 +3390,9 @@ export const listVncRunsByContainerInternal = internalQuery({
 
 /**
  * Authorizes a task run VNC token refresh for an authenticated team member.
- * Enforces explicit identity + teamMemberships check (getTeamId alone skips
- * membership when unauthenticated) and scopes to pve-lxc runs on a container.
+ * Enforces explicit identity + teamMemberships check, pve-lxc run binding, and
+ * server-recorded sandboxInstanceActivity ownership of the container by run.teamId
+ * (run.vscode.containerName alone is public-mutation writable and untrusted).
  */
 export const getVncRefreshTargetForUserInternal = internalQuery({
   args: {
@@ -3432,6 +3433,15 @@ export const getVncRefreshTargetForUserInternal = internalQuery({
           return membership !== null;
         },
         getRunById: () => ctx.db.get(args.taskRunId),
+        hasServerContainerOwnership: async (ownerTeamId, containerName) => {
+          const rows = await ctx.db
+            .query("sandboxInstanceActivity")
+            .withIndex("by_instanceId", (q) =>
+              q.eq("instanceId", containerName),
+            )
+            .collect();
+          return hasTrustedContainerOwnership(rows, ownerTeamId);
+        },
       },
       { teamSlugOrId: args.teamSlugOrId, taskRunId: args.taskRunId },
     );
