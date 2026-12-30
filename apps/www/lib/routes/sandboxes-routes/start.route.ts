@@ -533,43 +533,17 @@ sandboxesStartRouter.openapi(
       }
 
       try {
-        if (provider === "pve-lxc" && !usedWarmPool && rawPveLxcInstance) {
-          // Record ownership only for containers this request created on demand,
-          // using server-generated instance.id and verified team.uuid.
-          const adminClient = rawAdminClient ?? getConvexAdmin();
-          if (!adminClient) {
-            throw new Error(
-              "Convex admin client unavailable for PVE ownership record",
-            );
-          }
-          await adminClient.mutation(
-            internal.sandboxInstances.recordCreateInternal,
-            {
-              instanceId: rawPveLxcInstance.id,
-              provider: "pve-lxc",
-              vmid: rawPveLxcInstance.vmid,
-              hostname: rawPveLxcInstance.networking.hostname,
-              snapshotId: resolvedSnapshotId,
-              snapshotProvider: "pve-lxc",
-              templateVmid: resolvedTemplateVmid,
-              teamId: team.uuid,
-              userId: user?.id ?? jwtPayload?.userId,
-              isCloudWorkspace,
-            },
-          );
-        } else {
-          await convex.mutation(api.sandboxInstances.recordCreate, {
-            instanceId: instance.id,
-            provider: provider === "pve-lxc" ? "pve-lxc" : "morph",
-            vmid: rawPveLxcInstance?.vmid,
-            hostname: rawPveLxcInstance?.networking.hostname,
-            snapshotId: resolvedSnapshotId,
-            snapshotProvider: provider === "pve-lxc" ? "pve-lxc" : "morph",
-            templateVmid: resolvedTemplateVmid,
-            teamSlugOrId: body.teamSlugOrId,
-            isCloudWorkspace,
-          });
-        }
+        await convex.mutation(api.sandboxInstances.recordCreate, {
+          instanceId: instance.id,
+          provider: provider === "pve-lxc" ? "pve-lxc" : "morph",
+          vmid: rawPveLxcInstance?.vmid,
+          hostname: rawPveLxcInstance?.networking.hostname,
+          snapshotId: resolvedSnapshotId,
+          snapshotProvider: provider === "pve-lxc" ? "pve-lxc" : "morph",
+          templateVmid: resolvedTemplateVmid,
+          teamSlugOrId: body.teamSlugOrId,
+          isCloudWorkspace,
+        });
         console.log(
           `[sandboxes.start] Recorded instance creation for ${instance.id}`,
         );

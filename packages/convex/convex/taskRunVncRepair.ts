@@ -2,30 +2,80 @@ import { isUuid } from "../_shared/team";
 
 export const VNC_REPAIR_CANDIDATE_LIMIT = 50;
 
-export type VncContainerOwnershipRow = {
-  provider: string;
-  teamId?: string | undefined;
-  stoppedAt?: number | undefined;
+export type VncAllowedBinding = {
+  taskRunId: string;
+  teamId: string;
+  containerName: string;
 };
 
-/**
- * Evaluates server-recorded sandboxInstanceActivity rows for one container.
- * Any explicit teamId claim conflicting with teamId fails closed; unowned
- * activity rows (teamId undefined) never grant ownership on their own.
- */
-export function hasTrustedContainerOwnership(
-  rows: ReadonlyArray<VncContainerOwnershipRow>,
-  teamId: string,
-): boolean {
-  const claimed = rows.filter((row) => row.teamId !== undefined);
-  if (claimed.some((row) => row.teamId !== teamId)) {
+const MAX_VNC_ALLOWED_BINDINGS = 200;
+const MAX_VNC_ALLOWED_BINDING_JSON_LENGTH = 65536;
+const MAX_VNC_BINDING_FIELD_LENGTH = 256;
+
+function isValidVncAllowedBinding(entry: unknown): entry is VncAllowedBinding {
+  if (typeof entry !== "object" || entry === null) {
     return false;
   }
-  return rows.some(
-    (row) =>
-      row.provider === "pve-lxc" &&
-      row.teamId === teamId &&
-      row.stoppedAt === undefined,
+  if (!("taskRunId" in entry) || !("teamId" in entry) || !("containerName" in entry)) {
+    return false;
+  }
+  return (
+    typeof entry.taskRunId === "string" &&
+    entry.taskRunId.length > 0 &&
+    entry.taskRunId.length <= MAX_VNC_BINDING_FIELD_LENGTH &&
+    typeof entry.teamId === "string" &&
+    entry.teamId.length > 0 &&
+    entry.teamId.length <= MAX_VNC_BINDING_FIELD_LENGTH &&
+    typeof entry.containerName === "string" &&
+    entry.containerName.length > 0 &&
+    entry.containerName.length <= MAX_VNC_BINDING_FIELD_LENGTH &&
+    entry.containerName === entry.containerName.trim()
+  );
+}
+
+/**
+ * Parses admin-managed CMUX_VNC_CONTAINER_BINDINGS JSON. Convex deployment env
+ * is writable only by deployment admin credentials, never by Convex functions
+ * or public mutations, so values cannot carry pre-existing row poisoning.
+ * Unset, malformed, or oversized input fails closed to an empty allowlist.
+ */
+export function parseAllowedVncBindings(
+  raw: string | undefined,
+): VncAllowedBinding[] {
+  if (
+    !raw ||
+    raw.trim().length === 0 ||
+    raw.length > MAX_VNC_ALLOWED_BINDING_JSON_LENGTH
+  ) {
+    return [];
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      !Array.isArray(parsed) ||
+      parsed.length === 0 ||
+      parsed.length > MAX_VNC_ALLOWED_BINDINGS ||
+      !parsed.every(isValidVncAllowedBinding)
+    ) {
+      return [];
+    }
+    return parsed;
+  } catch {
+    return [];
+  }
+}
+
+export function hasAllowedVncBinding(
+  allowed: ReadonlyArray<VncAllowedBinding>,
+  teamId: string,
+  taskRunId: string,
+  containerName: string,
+): boolean {
+  return allowed.some(
+    (entry) =>
+      entry.teamId === teamId &&
+      entry.taskRunId === taskRunId &&
+      entry.containerName === containerName,
   );
 }
 
@@ -546,10 +596,6 @@ export async function findAuthorizedVncRefreshTarget<
     findTeamIdBySlug: (slug: string) => Promise<string | null>;
     hasTeamMembership: (teamId: string, userId: string) => Promise<boolean>;
     getRunById: (id: string) => Promise<TRun | null>;
-    hasServerContainerOwnership: (
-      teamId: string,
-      containerName: string,
-    ) => Promise<boolean>;
   },
   args: { teamSlugOrId: string; taskRunId: string },
 ): Promise<
@@ -578,19 +624,7 @@ export async function findAuthorizedVncRefreshTarget<
     !run.vscode ||
     run.vscode.provider !== "pve-lxc" ||
     !run.vscode.containerName ||
-    run.vscode.containerName.trim().length === 0 ||
-    run.vscode.containerName !== run.vscode.containerName.trim()
-  ) {
-    return null;
-  }
-
-  // run.vscode.containerName is client-writable via updateVSCodeInstance; require
-  // independent server-recorded ownership by run.teamId before any token read.
-  if (
-    !(await deps.hasServerContainerOwnership(
-      run.teamId,
-      run.vscode.containerName,
-    ))
+    run.vscode.containerName.trim().length === 0
   ) {
     return null;
   }
@@ -642,6 +676,11 @@ export type VncReconcileDeps<
     teamId: string,
     containerName: string,
   ) => Promise<TCandidate[]>;
+  hasConfiguredBinding: (
+    teamId: string,
+    taskRunId: string,
+    containerName: string,
+  ) => boolean;
   applyRepair: (args: {
     candidate: TTarget | TCandidate;
     containerName: string;
@@ -665,6 +704,18 @@ export async function runTaskRunVncReconciliation<
 
   const target = await deps.loadAuthorizedTarget();
   if (!target) {
+    return { status: "not_authorized", updatedCount: 0, skippedCount: 0 };
+  }
+
+  // Exact admin-configured (team, run, container) binding is required before any
+  // privileged container token read; run.vscode fields alone are untrusted.
+  if (
+    !deps.hasConfiguredBinding(
+      target.teamId,
+      target.taskRunId,
+      target.containerName,
+    )
+  ) {
     return { status: "not_authorized", updatedCount: 0, skippedCount: 0 };
   }
 
@@ -696,6 +747,17 @@ export async function runTaskRunVncReconciliation<
   let hadGuardFailure = false;
 
   for (const candidate of candidates) {
+    if (
+      !deps.hasConfiguredBinding(
+        candidate.teamId,
+        candidate.taskRunId,
+        target.containerName,
+      )
+    ) {
+      skippedCount += 1;
+      continue;
+    }
+
     const refresh = buildVncTokenRefresh(
       {
         _id: candidate.taskRunId,

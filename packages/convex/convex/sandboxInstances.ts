@@ -22,11 +22,8 @@ import {
   snapshotProviderValidator,
 } from "../_shared/provider-validators";
 import {
-  buildPublicCreateActivityInsert,
-  buildPublicCreateActivityPatch,
-  buildPublicResumeActivityInsert,
-  buildRecordCreateInternalPatch,
   buildSandboxInstanceActivityInsert,
+  buildSandboxInstanceActivityMetadata,
   canRecordResumeForOwnership,
 } from "./sandboxInstances.helpers";
 
@@ -147,13 +144,13 @@ export const recordResume = authMutation({
         lastResumedAt: Date.now(),
       });
     } else {
-      await ctx.db.insert(
-        "sandboxInstanceActivity",
-        buildPublicResumeActivityInsert(
-          { instanceId: args.instanceId, provider, teamId },
-          Date.now(),
-        ),
-      );
+      await ctx.db.insert("sandboxInstanceActivity", {
+        instanceId: args.instanceId,
+        provider,
+        lastResumedAt: Date.now(),
+        teamId,
+        createdAt: Date.now(),
+      });
     }
   },
 });
@@ -244,10 +241,8 @@ export const recordCreateInternal = internalMutation({
       .first();
 
     if (existing) {
-      await ctx.db.patch(
-        existing._id,
-        buildRecordCreateInternalPatch(existing, args),
-      );
+      // Update existing record (shouldn't normally happen)
+      await ctx.db.patch(existing._id, buildSandboxInstanceActivityMetadata(args));
     } else {
       await ctx.db.insert(
         "sandboxInstanceActivity",
@@ -259,8 +254,8 @@ export const recordCreateInternal = internalMutation({
 
 /**
  * Record that an instance was created.
- * Public activity tracking only: pve-lxc team ownership is never written here so
- * callers cannot bind arbitrary instanceIds to their team for token reads.
+ * Called from the sandbox start route after starting a new sandbox.
+ * Requires auth and verifies the user belongs to the specified team.
  */
 export const recordCreate = authMutation({
   args: {
@@ -286,9 +281,12 @@ export const recordCreate = authMutation({
       .first();
 
     if (existing) {
+      // Update existing record (shouldn't normally happen)
       await ctx.db.patch(
         existing._id,
-        buildPublicCreateActivityPatch({
+        buildSandboxInstanceActivityMetadata({
+          teamId,
+          userId,
           vmid: args.vmid,
           hostname: args.hostname,
           snapshotId: args.snapshotId,
@@ -300,7 +298,7 @@ export const recordCreate = authMutation({
     } else {
       await ctx.db.insert(
         "sandboxInstanceActivity",
-        buildPublicCreateActivityInsert(
+        buildSandboxInstanceActivityInsert(
           {
             instanceId: args.instanceId,
             provider: args.provider,

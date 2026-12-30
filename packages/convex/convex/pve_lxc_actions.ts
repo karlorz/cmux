@@ -5,6 +5,8 @@ import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import {
   applyVncTokenToUrl,
+  hasAllowedVncBinding,
+  parseAllowedVncBindings,
   runTaskRunVncReconciliation,
   type VncReconcileResult,
   type VncTokenRepairStatus,
@@ -211,6 +213,13 @@ export const reconcileTaskRunVncToken = action({
     skippedCount: v.number(),
   }),
   handler: async (ctx, args): Promise<VncReconcileResult> => {
+    const rawAllowed = process.env.CMUX_VNC_CONTAINER_BINDINGS;
+    const allowedBindings = parseAllowedVncBindings(rawAllowed);
+    if (rawAllowed && allowedBindings.length === 0) {
+      console.warn(
+        "[pve_lxc_actions] CMUX_VNC_CONTAINER_BINDINGS is malformed or invalid; VNC reconcile disabled",
+      );
+    }
     return runTaskRunVncReconciliation<
       VncRepairTargetRow,
       VncRepairCandidateRow
@@ -237,6 +246,13 @@ export const reconcileTaskRunVncToken = action({
             teamId,
             containerName,
           }),
+        hasConfiguredBinding: (teamId, taskRunId, containerName) =>
+          hasAllowedVncBinding(
+            allowedBindings,
+            teamId,
+            taskRunId,
+            containerName,
+          ),
         applyRepair: ({
           candidate,
           containerName,
