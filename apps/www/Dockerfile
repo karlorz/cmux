@@ -43,9 +43,10 @@ COPY packages/pve-vm-client/package.json ./packages/pve-vm-client/
 COPY packages/pr-heatmap/package.json ./packages/pr-heatmap/
 COPY scripts/package.json ./scripts/
 
-# Install all dependencies (need devDependencies for build)
+# Install all dependencies (need devDependencies for build).
+# Hoisted layout keeps workspace packages resolvable from root node_modules.
 ENV BUN_FROZEN_LOCKFILE=false
-RUN rm -f bun.lock && bun install --ignore-scripts
+RUN rm -f bun.lock && bun install --ignore-scripts --linker=hoisted
 
 # =============================================================================
 # Stage 2: Build the application
@@ -98,14 +99,14 @@ COPY scripts/package.json ./scripts/
 # Copy root config files
 COPY package.json bun.lock .npmrc tsconfig.json tsconfig.base.json ./
 
-# Re-hydrate dependencies against the apps/www build graph. The manifest-only
-# install from the deps stage is not enough for Bun to resolve the nested
-# workspace graph during generate-openapi-client in CI.
-RUN bun install --ignore-scripts --frozen-lockfile
+# Re-hydrate dependencies against the apps/www build graph with hoisted layout.
+# Bun 1.5 defaults to isolated linking, which hides workspace dependencies from
+# root node_modules; --linker=hoisted keeps them resolvable from root.
+RUN bun install --ignore-scripts --frozen-lockfile --linker=hoisted
 
-# Re-link @cmux workspace packages to local source and expose the
-# workspace-root node_modules to apps/www so Bun can resolve build-time
-# packages during generate-openapi-client inside Docker.
+# Re-link @cmux workspace packages to local source so subpath exports resolve
+# during generate-openapi-client inside Docker. Keep Bun's per-workspace
+# node_modules intact for any non-hoisted versioned packages.
 RUN rm -rf node_modules/@cmux && mkdir -p node_modules/@cmux \
     && ln -s ../../packages/shared node_modules/@cmux/shared \
     && ln -s ../../packages/convex node_modules/@cmux/convex \
@@ -113,9 +114,7 @@ RUN rm -rf node_modules/@cmux && mkdir -p node_modules/@cmux \
     && ln -s ../../packages/morphcloud-openapi-client node_modules/@cmux/morphcloud-openapi-client \
     && ln -s ../../packages/pve-vm-client node_modules/@cmux/pve-vm-client \
     && ln -s ../../packages/www-openapi-client node_modules/@cmux/www-openapi-client \
-    && ln -s ../../packages/pve-lxc-client node_modules/@cmux/pve-lxc-client \
-    && rm -rf apps/www/node_modules \
-    && ln -s ../../node_modules apps/www/node_modules
+    && ln -s ../../packages/pve-lxc-client node_modules/@cmux/pve-lxc-client
 
 # Build arguments for environment variables (needed at build time)
 ARG NEXT_PUBLIC_CONVEX_URL
